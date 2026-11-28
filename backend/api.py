@@ -3,10 +3,11 @@ import sys
 
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
@@ -28,9 +29,15 @@ BASE_DIR = Path(__file__).resolve().parent
 # MODELOS DE ENTRADA / SALIDA
 # ============================================================
 
+class ChatHistoryMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str
+
+
 class ChatRequest(BaseModel):
     message: str
     last_patient_id: str | None = None
+    history: list[ChatHistoryMessage] = Field(default_factory=list)
 
 
 class ChatResponse(BaseModel):
@@ -241,7 +248,11 @@ async def chat(
             ) = await execute_question(
                 graph_app,
                 payload.message,
-                payload.last_patient_id
+                payload.last_patient_id,
+                [
+                    item.model_dump()
+                    for item in payload.history[-10:]
+                ]
             )
 
         # ----------------------------------------------------

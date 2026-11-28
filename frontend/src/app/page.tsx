@@ -3,7 +3,12 @@
 import { useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkBreaks from "remark-breaks";
-import { sendChatMessage } from "@/lib/api";
+import {
+  sendChatMessage,
+  type ClinicalAnalysis,
+  type ConversationMessage,
+  type SymptomAnalysis,
+} from "@/lib/api";
 
 export interface MedicalDocument {
   id: string;
@@ -20,6 +25,116 @@ interface Message {
   sender: "user" | "agent";
   text: string;
   documents?: MedicalDocument[];
+  route?: string | null;
+  symptomAnalysis?: SymptomAnalysis;
+  clinicalAnalysis?: ClinicalAnalysis;
+}
+
+function stringsFrom(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    : [];
+}
+
+function comparisonTokens(value: string): string[] {
+  const stopWords = new Set([
+    "a", "al", "algo", "algun", "alguna", "algunas", "algunos", "como", "con",
+    "cual", "cuando", "de", "del", "desde", "el", "ella", "en", "es", "esta",
+    "hay", "la", "las", "lo", "los", "mas", "o", "para", "por", "que", "se",
+    "su", "sus", "un", "una", "unas", "uno", "unos", "y",
+  ]);
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .match(/[a-z0-9]+/g)
+    ?.filter((token) => !stopWords.has(token)) ?? [];
+}
+
+function hasSameClinicalContent(first: string, second: string): boolean {
+  const firstTokens = comparisonTokens(first);
+  const secondTokens = comparisonTokens(second);
+  if (firstTokens.length === 0 || secondTokens.length === 0) return false;
+
+  const firstSet = new Set(firstTokens);
+  const secondSet = new Set(secondTokens);
+  return firstSet.size === secondSet.size &&
+    [...firstSet].every((token) => secondSet.has(token));
+}
+
+function uniqueClinicalContent(items: string[]): string[] {
+  return items.filter((item, index) =>
+    !items.slice(0, index).some((previous) =>
+      hasSameClinicalContent(item, previous)
+    )
+  );
+}
+
+function clinicalDetailsForMessage(
+  response: string,
+  symptomAnalysis?: SymptomAnalysis,
+  clinicalAnalysis?: ClinicalAnalysis,
+): { questions: string[]; additionalInformation: string[] } {
+  const allQuestions = uniqueClinicalContent(
+    stringsFrom(symptomAnalysis?.questions)
+  );
+  return {
+    questions: allQuestions.filter((question) => !hasSameClinicalContent(question, response)),
+    additionalInformation: uniqueClinicalContent(
+      stringsFrom(clinicalAnalysis?.additional_information)
+    )
+      .filter((item) =>
+        !hasSameClinicalContent(item, response) &&
+        !allQuestions.some((question) => hasSameClinicalContent(item, question))
+      ),
+  };
+}
+
+function ClinicalDetails({
+  response,
+  route,
+  symptomAnalysis,
+  clinicalAnalysis,
+}: {
+  response: string;
+  route?: string | null;
+  symptomAnalysis?: SymptomAnalysis;
+  clinicalAnalysis?: ClinicalAnalysis;
+}) {
+  if (route !== "clinico" && route !== "datos_y_clinico") return null;
+
+  const { questions, additionalInformation } = clinicalDetailsForMessage(
+    response,
+    symptomAnalysis,
+    clinicalAnalysis,
+  );
+  if (questions.length === 0 && additionalInformation.length === 0) return null;
+
+  return (
+    <div className="mt-3 border-t border-slate-700 pt-2 space-y-1.5">
+      {questions.length > 0 && (
+        <details className="text-xs">
+          <summary className="cursor-pointer text-teal-300 hover:text-teal-200">
+            Preguntas sugeridas
+          </summary>
+          <ul className="mt-2 list-disc space-y-1 pl-7 text-slate-300">
+            {questions.map((question, index) => <li key={`${question}-${index}`}>{question}</li>)}
+          </ul>
+        </details>
+      )}
+
+      {additionalInformation.length > 0 && (
+        <details className="text-xs">
+          <summary className="cursor-pointer text-teal-300 hover:text-teal-200">
+            Información adicional útil
+          </summary>
+          <ul className="mt-2 list-disc space-y-1 pl-7 text-slate-300">
+            {additionalInformation.map((item, index) => <li key={`${item}-${index}`}>{item}</li>)}
+          </ul>
+        </details>
+      )}
+    </div>
+  );
 }
 
 export default function Home() {
@@ -50,7 +165,32 @@ export default function Home() {
     setLoading(true);
 
     try {
-      const botResponse = await sendChatMessage(userText, lastPatientId);
+      const history: ConversationMessage[] = messages
+        .slice(1)
+        .map((msg): ConversationMessage => {
+          const { questions, additionalInformation } =
+            msg.sender === "agent"
+              ? clinicalDetailsForMessage(
+                  msg.text,
+                  msg.symptomAnalysis,
+                  msg.clinicalAnalysis,
+                )
+              : { questions: [], additionalInformation: [] };
+          return {
+            role: msg.sender === "agent" ? "assistant" : "user",
+            content: [
+              msg.text,
+              ...(questions.length
+                ? [`Preguntas sugeridas:\n${questions.join("\n")}`]
+                : []),
+              ...(additionalInformation.length
+                ? [`Información adicional útil:\n${additionalInformation.join("\n")}`]
+                : []),
+            ].filter(Boolean).join("\n\n"),
+          };
+        })
+        .slice(-10);
+      const botResponse = await sendChatMessage(userText, lastPatientId, history);
       setLastPatientId(botResponse.last_patient_id);
 
       const responseText = botResponse.response || "";
@@ -69,7 +209,14 @@ export default function Home() {
 
       setMessages((prev) => [
         ...prev,
-        { sender: "agent", text: responseText, documents: responseDocs },
+        {
+          sender: "agent",
+          text: responseText,
+          documents: responseDocs,
+          route: botResponse.route,
+          symptomAnalysis: botResponse.symptom_analysis,
+          clinicalAnalysis: botResponse.clinical_analysis,
+        },
       ]);
     } catch (error) {
       setMessages((prev) => [
@@ -151,6 +298,15 @@ export default function Home() {
                     msg.text
                   )}
                 </div>
+
+                {msg.sender === "agent" && (
+                  <ClinicalDetails
+                    response={msg.text}
+                    route={msg.route}
+                    symptomAnalysis={msg.symptomAnalysis}
+                    clinicalAnalysis={msg.clinicalAnalysis}
+                  />
+                )}
 
                 {/* Muestra adjuntos ÚNICAMENTE si este mensaje concreto los contiene */}
                 {Array.isArray(msg.documents) && msg.documents.length > 0 && (
